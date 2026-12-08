@@ -44,6 +44,16 @@ async function requestDatabase(database: string, method: "PUT" | "DELETE"): Prom
     });
 }
 
+async function putRawDocument(database: string, document: { _id: string; [key: string]: unknown }): Promise<void> {
+    const response = await fetch(`${couchDbUrl}/${database}/${encodeURIComponent(document._id)}`, {
+        method: "PUT",
+        headers: { authorization: authHeader, "content-type": "application/json" },
+        body: JSON.stringify(document),
+    });
+    const body = await response.text();
+    assert(response.ok, `Could not store fixture document ${document._id}: HTTP ${response.status} ${body}`);
+}
+
 function makeConfig(name: string, database: string): PeerCouchDBConf {
     return {
         type: "couchdb",
@@ -263,15 +273,159 @@ Deno.test("PeerCouchDB allows legacy writes with a whitespace-only ID key", asyn
     }
 });
 
+Deno.test("PeerCouchDB fetches the encryption salt after replacing a failed connection", async () => {
+    await waitForCouchDb();
+    const suffix = crypto.randomUUID().replaceAll("-", "");
+    const database = `livesync_bridge_salt_${suffix}`;
+    const created = await requestDatabase(database, "PUT");
+    assert(created.ok, `Could not create integration database: HTTP ${created.status} ${await created.text()}`);
+    const config = makeConfig(`salt-${suffix}`, database);
+    const bridge = new PeerCouchDB({ ...config, useRemoteTweaks: true }, async () => {});
+    let failedFetches = 0;
+    const first = new DirectFileManipulator(config, {
+        fetch: (request, init) => {
+            const url = new URL(new Request(request, init).url);
+            if (decodeURIComponent(url.pathname).includes("/_local/") && url.pathname.includes("sync_parameters")) {
+                failedFetches++;
+                return Promise.resolve(Response.json({ error: "unavailable" }, { status: 503 }));
+            }
+            return globalThis.fetch(request, init);
+        },
+    });
+    try {
+        await putRawDocument(database, {
+            _id: MILESTONE_DOCID,
+            created: Date.now(),
+            tweak_values: { PREFERRED: { ...TweakValuesTemplate, encrypt: true, usePathObfuscation: true } },
+        });
+        await first.ready.promise;
+        const failure = await first.getReplicationPBKDF2Salt(first.getSettings()).then(
+            () => undefined,
+            (error: unknown) => error,
+        );
+        assert(failure instanceof Error && failure.message.includes("Failed to fetch synchronisation parameters"),
+            "The first salt fetch should fail while the original connection is open");
+        assert(failedFetches > 0, "The salt request should reach the fixture");
+        await first.close();
 
-Deno.test("PeerCouchDB resumes a stopped peer and delivers offline changes to storage", async () => {
+        await bridge.start();
+        const path = "after-replacement.md" as FilePathWithPrefix;
+        const content = "written by the replacement";
+        assert(await bridge.put(path, { ctime: 1, mtime: 2, size: content.length, data: [content] }),
+            "The bridge should encrypt a write using the replacement's own connection");
+        const read = await bridge.get(path);
+        assert(read !== false, "The bridge should be able to read the encrypted note");
+        assert(Array.isArray(read.data), "The replacement should read the note as text");
+        assertEquals(getDocData(read.data), content, "The replacement should recover the content it encrypted");
+    } finally {
+        await bridge.stop();
+        await Promise.allSettled([first.close(), bridge.man?.close()]);
+        await (await requestDatabase(database, "DELETE")).text();
+    }
+});
+
+Deno.test("PeerCouchDB rejects unmarked ciphertext without overwriting storage or advancing the checkpoint", async () => {
+    await waitForCouchDb();
+    const suffix = crypto.randomUUID().replaceAll("-", "");
+    const database = `livesync_bridge_unmarked_chunk_${suffix}`;
+    const created = await requestDatabase(database, "PUT");
+    assert(created.ok, `Could not create integration database: HTTP ${created.status} ${await created.text()}`);
+    const tempDir = await Deno.makeTempDir({ prefix: "peer-couchdb-unmarked-chunk-" });
+    const config = { ...makeConfig(`unmarked-chunk-${suffix}`, database), obfuscatePassphrase: "" };
+    const hub = new Hub({ peers: [] });
+    const path = "existing.md";
+    const laterPath = "later.md";
+    // Seed the Chunk before the live feed opens so the reader finds it through CouchDB.
+    const chunkId = "h:+unmarked-fixture";
+    const ciphertext = "%=Zml4dHVyZQ==";
+    const previousContent = "existing content";
+    let badUpdateDelivered = false;
+    let badUpdateRejected = false;
+    let laterDispatchCompleted = false;
+    const source = new PeerCouchDB(config, async (peer, deliveredPath, data) => {
+        await hub.dispatch(peer, deliveredPath, data);
+        if (deliveredPath === path) badUpdateDelivered = true;
+        if (deliveredPath === laterPath) {
+            // Let the watcher's continuation acknowledge the completed callback before this test resumes.
+            setTimeout(() => laterDispatchCompleted = true, 0);
+        }
+    });
+    const storage = new PeerStorage({
+        type: "storage", name: `unmarked-chunk-storage-${suffix}`, baseDir: tempDir,
+    }, async () => {});
+    const settings = new Map<string, string>();
+    storage.getSetting = (key) => settings.get(key) ?? null;
+    storage.setSetting = (key, value) => { settings.set(key, value); };
+    source.getSetting = (key) => settings.get(source._getKey(key)) ?? null;
+    source.setSetting = (key, value) => { settings.set(source._getKey(key), value); };
+    hub.peers = [source, storage];
+    const waitFor = async (condition: () => boolean | Promise<boolean>, description: string) => {
+        const deadline = Date.now() + 15_000;
+        while (!await condition()) {
+            assert(Date.now() < deadline, description);
+            await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+    };
+    let writer: DirectFileManipulator | undefined;
+    try {
+        await putRawDocument(database, { _id: MILESTONE_DOCID, created: Date.now() });
+        writer = new DirectFileManipulator(config, { fetch: globalThis.fetch });
+        await writer.ready.promise;
+        await writer.close();
+        writer = undefined;
+        await putRawDocument(database, { _id: chunkId, type: "leaf", data: ciphertext });
+        await Deno.writeTextFile(`${tempDir}/${path}`, previousContent);
+        await source.start();
+        await waitFor(() => (source.getSetting("since") ?? "") !== "",
+            "The initial milestone should establish a safe checkpoint");
+        const safeCheckpoint = source.getSetting("since");
+        const read = source.man.getByMeta.bind(source.man);
+        source.man.getByMeta = async (entry) => {
+            try {
+                return await read(entry);
+            } catch (error) {
+                if (entry.path === path) badUpdateRejected = true;
+                throw error;
+            }
+        };
+        const info = { ctime: Date.now(), mtime: Date.now(), size: ciphertext.length };
+        await putRawDocument(database, { _id: path, path, type: "plain", children: [chunkId], ...info });
+        await waitFor(() => badUpdateRejected || badUpdateDelivered, "The bridge should attempt to read the malformed note");
+        assertEquals(await Deno.readTextFile(`${tempDir}/${path}`), previousContent, "The previous file must be preserved");
+        assert(badUpdateRejected && !badUpdateDelivered, "The ciphertext update should fail before delivery");
+
+        writer = new DirectFileManipulator(config, { fetch: globalThis.fetch });
+        await writer.ready.promise;
+        const laterContent = "valid update";
+        assert(await writer.put(laterPath, new Blob([laterContent], { type: "text/plain" }),
+            { ...info, size: laterContent.length }, "plain"), "The later valid note should be written");
+        await waitFor(async () => {
+            try {
+                return await Deno.readTextFile(`${tempDir}/${laterPath}`) === laterContent;
+            } catch (error) {
+                if (!(error instanceof Deno.errors.NotFound)) throw error;
+                return false;
+            }
+        }, "The later valid note should reach storage");
+        await waitFor(() => laterDispatchCompleted, "The later dispatch should finish");
+        assertEquals(source.getSetting("since"), safeCheckpoint,
+            "The checkpoint must remain at the safe position before the rejected update");
+    } finally {
+        await source.stop();
+        await Promise.allSettled([source.man?.close(), writer?.close()]);
+        await (await requestDatabase(database, "DELETE")).text();
+        await Deno.remove(tempDir, { recursive: true });
+    }
+});
+
+Deno.test("PeerCouchDB resumes an encrypted peer with remote tweaks and synchronises in both directions", async () => {
     await waitForCouchDb();
     const suffix = crypto.randomUUID().replaceAll("-", "");
     const database = `livesync_bridge_checkpoint_${suffix}`;
     const created = await requestDatabase(database, "PUT");
     assert(created.ok, `Could not create checkpoint database: HTTP ${created.status} ${await created.text()}`);
     const tempDir = await Deno.makeTempDir({ prefix: "peer-couchdb-checkpoint-" });
-    const config = { ...makeConfig(`checkpoint-${suffix}`, database), passphrase: "", obfuscatePassphrase: "" };
+    const config = { ...makeConfig(`checkpoint-${suffix}`, database), useRemoteTweaks: true } as const;
     const writer = new DirectFileManipulator(config, { fetch: globalThis.fetch });
     const hub = new Hub({ peers: [] });
     const delivered: string[] = [];
@@ -302,12 +456,11 @@ Deno.test("PeerCouchDB resumes a stopped peer and delivers offline changes to st
     const info = { ctime: 1_700_000_000_000, mtime: 1_700_000_002_000, size: 6 };
     try {
         await writer.ready.promise;
-        const milestone = await fetch(`${couchDbUrl}/${database}/${MILESTONE_DOCID}`, {
-            method: "PUT",
-            headers: { authorization: authHeader, "content-type": "application/json" },
-            body: JSON.stringify({ _id: MILESTONE_DOCID, created: Date.now() }),
+        await putRawDocument(database, {
+            _id: MILESTONE_DOCID,
+            created: Date.now(),
+            tweak_values: { PREFERRED: { ...TweakValuesTemplate, encrypt: true, usePathObfuscation: true } },
         });
-        assert(milestone.ok, `Could not create the checkpoint milestone: ${await milestone.text()}`);
         hub.peers = [first, storage];
         await first.start();
         assert(await writer.put("before.md", new Blob(["before"], { type: "text/plain" }), info, "plain"), "The first note should be written");
@@ -325,6 +478,19 @@ Deno.test("PeerCouchDB resumes a stopped peer and delivers offline changes to st
         await waitForFile("offline.md", "missed");
         assertEquals(delivered.includes("before.md"), false, "The resumed feed should not replay the note before its saved position");
         assert(restarted.getSetting("since") !== saved, "The offline change should advance the saved position");
+        assert(await writer.put("after.md", new Blob(["remote"], { type: "text/plain" }), info, "plain"),
+            "A remote note should be written after restart");
+        await waitForFile("after.md", "remote");
+
+        const outboundContent = "local edit";
+        const outboundPath = "local.md" as FilePathWithPrefix;
+        await Deno.writeTextFile(`${tempDir}/${outboundPath}`, outboundContent);
+        const outbound = await storage.get(outboundPath);
+        assert(outbound !== false, "The test should read the local edit from storage");
+        await hub.dispatch(storage, outboundPath, outbound);
+        const remoteCopy = await writer.get(outboundPath);
+        assert(remoteCopy !== false, "The reference reader should receive the local edit");
+        assertEquals(getDocData(remoteCopy.data), outboundContent, "The remote copy should match the local edit");
     } finally {
         await Promise.allSettled([first.stop(), restarted.stop()]);
         await Promise.allSettled([writer.close(), first.man?.close(), restarted.man?.close()]);
