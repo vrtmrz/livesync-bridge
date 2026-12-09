@@ -167,6 +167,11 @@ restore older content. The resume position advances through completed changes on
 later changes can be replayed after restart if an earlier one keeps failing. Retries
 keep pending change metadata in memory and read file content from CouchDB as needed.
 
+With end-to-end encryption enabled, the bridge now requires encrypted file
+content by default. Unencrypted content written to the same database by another
+tool may fail to load. If a required Chunk is rejected while the bridge reads a
+file, the update stays pending while later changes can still be delivered.
+
 # Docker Instructions
 
 1. Clone the GitHub Repository
