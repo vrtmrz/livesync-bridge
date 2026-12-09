@@ -343,7 +343,7 @@ export class PeerStorage extends Peer {
                 // supersedes the earlier watcher event's content.
                 data = await this.get(path, access);
                 if (!isCurrent()) return;
-                if (data !== false) await this.writeFileStat(path, undefined, access, isCurrent);
+                if (data !== false && !this.config.useChokidar) this.knownFiles.add(await this.resolveStoragePath(path, access));
             } catch (ex) {
                 if (!(ex instanceof Deno.errors.NotFound)) {
                     this.normalLog(`File read failed: ${path}`, LOG_LEVEL_NOTICE);
@@ -355,8 +355,17 @@ export class PeerStorage extends Peer {
             const repeating = await this.isRepeating(path, data, this.pathPolicy(access));
             if (!repeating && isCurrent()) {
                 this.sendLog(`${path} change detected`);
-                await this.dispatchToHub(this, access ? path : this.toGlobalPath(path), data);
+                try {
+                    await this.dispatchToHub(this, access ? path : this.toGlobalPath(path), data);
+                } catch (error) {
+                    this.cache.clear();
+                    throw error;
+                }
             }
+            const sentStat = { isFile: true, mtime: new Date(data.mtime), size: data.size } as Deno.FileInfo;
+            await this.writeFileStat(path, sentStat, access, isCurrent).catch((ex) => {
+                if (!(ex instanceof Deno.errors.NotFound)) throw ex;
+            });
         });
         return Promise.resolve();
     }

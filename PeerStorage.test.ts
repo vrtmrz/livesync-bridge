@@ -490,6 +490,65 @@ Deno.test("PeerStorage forwards local edits after suppressing a received nested 
     }
 });
 
+Deno.test("PeerStorage sends a file again after its delivery failed", async () => {
+    const tempDir = await Deno.makeTempDir({ prefix: "peer-storage-failed-delivery-" });
+    const ignoreRejectedDispatch = (event: PromiseRejectionEvent) => event.preventDefault();
+    globalThis.addEventListener("unhandledrejection", ignoreRejectedDispatch);
+    try {
+        const { peer } = makeWritePeer(tempDir);
+        const path = join(tempDir, "note.md");
+        await Deno.writeTextFile(path, "text");
+        let attempts = 0;
+        peer.dispatchToHub = () => {
+            attempts++;
+            return attempts === 1 ? Promise.reject(new Error("delivery failed")) : Promise.resolve();
+        };
+
+        await peer.dispatch(path);
+        await serialized(path, () => Promise.resolve());
+        assertEquals(attempts, 1, "The file should be sent");
+        assertEquals(await peer.isChanged("note.md"), true, "A failed delivery must leave the file for the offline scan");
+
+        await peer.dispatch(path);
+        await serialized(path, () => Promise.resolve());
+        assertEquals(attempts, 2, "The next event must send the same content again");
+        assertEquals(await peer.isChanged("note.md"), false, "A delivered file should not be sent again");
+    } finally {
+        globalThis.removeEventListener("unhandledrejection", ignoreRejectedDispatch);
+        await Deno.remove(tempDir, { recursive: true });
+    }
+});
+
+Deno.test("PeerStorage Deno parent removal deletes a file whose delivery failed", async () => {
+    const tempDir = await Deno.makeTempDir({ prefix: "peer-storage-failed-delivery-removal-" });
+    const directory = join(tempDir, "removed");
+    const child = join(directory, "note.md");
+    const ignoreRejectedDispatch = (event: PromiseRejectionEvent) => event.preventDefault();
+    globalThis.addEventListener("unhandledrejection", ignoreRejectedDispatch);
+    try {
+        const { peer } = makeWritePeer(`${tempDir}/`);
+        const deleted: string[] = [];
+        peer.dispatchToHub = (_source, path, data) => {
+            if (data !== false) return Promise.reject(new Error("delivery failed"));
+            deleted.push(path);
+            return Promise.resolve();
+        };
+        await Deno.mkdir(directory);
+        await Deno.writeTextFile(child, "partly delivered");
+        await peer.dispatch(child);
+        await serialized(child, () => Promise.resolve());
+
+        await Deno.remove(directory, { recursive: true });
+        peer.processFile({ kind: "remove", paths: [directory] });
+        await settleDenoEvents();
+
+        assertEquals(deleted.join(","), "removed/note.md", "A parent-only removal should delete the file whose delivery failed");
+    } finally {
+        globalThis.removeEventListener("unhandledrejection", ignoreRejectedDispatch);
+        await Deno.remove(tempDir, { recursive: true });
+    }
+});
+
 type ChokidarUnlinkFixture = {
     path: string;
     watcher: ControlledChokidarWatcher;
