@@ -216,9 +216,10 @@ export class PeerStorage extends Peer {
             const writtensize = await fp.write(incoming);
             await fp.truncate(writtensize);
             await fp.utime(new Date(data.mtime), new Date(data.mtime));
+            const stat = await fp.stat();
             fp.close();
             this.receiveLog(`${lp} saved`);
-            await this.writeFileStat(pathSrc, undefined, access);
+            await this.writeFileStat(pathSrc, stat, access);
             this.runScript(path, false);
             return true;
         } catch (ex) {

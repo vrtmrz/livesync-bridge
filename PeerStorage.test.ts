@@ -429,6 +429,74 @@ Deno.test("PeerStorage logs each rejected empty write with its reported size", a
     }
 });
 
+// A local writer may put a file in a received note's place right after the bridge has
+// written it. The stored stat must describe the bridge's own write, or the local file
+// is taken for the received one and never sent.
+const localReplacements = [
+    {
+        name: "by rename",
+        replace: (path: string, prepared: string) => Deno.renameSync(prepared, path),
+    },
+    {
+        name: "in place",
+        replace: (path: string, _prepared: string) => Deno.writeFileSync(path, new TextEncoder().encode("rewritten in place by a local writer")),
+    },
+];
+
+for (const replacement of localReplacements) {
+    Deno.test(`PeerStorage sees a file replaced ${replacement.name} right after a received write as changed`, async () => {
+        const tempDir = await Deno.makeTempDir({ prefix: "peer-storage-replaced-after-write-" });
+        try {
+            const { peer } = makeWritePeer(tempDir);
+            const filename = "note.md";
+            const path = join(tempDir, filename);
+            const prepared = join(tempDir, "prepared.tmp");
+            await Deno.writeTextFile(prepared, "replaced by a local writer");
+            const receiveLog = peer.receiveLog.bind(peer);
+            let replaced = false;
+            // The "saved" message is logged between closing the written file and storing its stat.
+            peer.receiveLog = (message, level) => {
+                if (!replaced && message.endsWith(" saved")) {
+                    replacement.replace(path, prepared);
+                    replaced = true;
+                }
+                receiveLog(message, level);
+            };
+
+            assertEquals(await peer.put(filename, textFileData("text")), true, "The received file should be saved");
+            assert(replaced, "The file should have been replaced right after the received write");
+            assertEquals(await peer.isChanged(filename), true, "The replaced file should be seen as changed");
+        } finally {
+            await Deno.remove(tempDir, { recursive: true });
+        }
+    });
+}
+
+Deno.test("PeerStorage stores the modification time and size of a received write", async () => {
+    const tempDir = await Deno.makeTempDir({ prefix: "peer-storage-received-stat-" });
+    try {
+        const { peer } = makeWritePeer(tempDir);
+        const stored: string[] = [];
+        const setSetting = peer.setSetting;
+        peer.setSetting = (key, value) => {
+            if (key.includes("file-stat")) stored.push(value);
+            return setSetting(key, value);
+        };
+        const filename = "note.md";
+        const path = join(tempDir, filename);
+        const data = textFileData("text");
+
+        assertEquals(await peer.put(filename, data), true, "The received file should be saved");
+        const stat = Deno.statSync(path);
+        assertEquals(stored.length, 1, "One stat should be stored for the received write");
+        assertEquals(stored[0], `${stat.mtime?.getTime() ?? 0}-${stat.size}`, "The stored stat should match the file on disk");
+        assertEquals(stored[0].split("-")[0], `${data.mtime}`, "The stored modification time should be the received one");
+        assertEquals(await peer.isChanged(filename), false, "The received write should not be seen as a local change");
+    } finally {
+        await Deno.remove(tempDir, { recursive: true });
+    }
+});
+
 for (const [name, toBaseDir] of [
     ["an absolute base directory", (dir: string) => `${dir}/`],
     ["a ./ base directory", (dir: string) => `./${basename(dir)}/`],
